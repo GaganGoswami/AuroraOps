@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# checkpoint — Local git push proxy with AI-driven validation pipeline
+#
+# Usage:
+#   checkpoint init                    Initialize gate in current repo
+#   checkpoint                         Run TUI on latest branch
+#   checkpoint run [branch]            Run pipeline non-interactively
+#   checkpoint status                  Show last pipeline run results
+#   checkpoint cache clear             Clear stage result cache
+#
+# As a git remote (after 'checkpoint init'):
+#   git push checkpoint <branch>
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/events.sh
+source "${SCRIPT_DIR}/lib/events.sh"
+# shellcheck source=lib/cache.sh
+source "${SCRIPT_DIR}/lib/cache.sh"
+
+CHECKPOINT_PUSH_TARGET="${CHECKPOINT_PUSH_TARGET:-origin}"
+CHECKPOINT_OPEN_PR="${CHECKPOINT_OPEN_PR:-1}"
+CHECKPOINT_WORKTREE_ROOT="${CHECKPOINT_WORKTREE_ROOT:-${HOME}/.auroraops/checkpoint-worktrees}"
+
+usage() {
+  cat >&2 <<'EOF'
+checkpoint — local push gate with AI review, test, docs, lint pipeline
+
+COMMANDS
+  init                   Configure checkpoint as a git remote in this repo
+  run [branch]           Run pipeline on a branch (defaults to HEAD)
+  status                 Show results of last pipeline run
+  cache clear            Clear stage result cache
+  help                   Show this message
+
+PIPELINE STAGES (in order):
+  00-secrets  Scan for leaked credentials (always runs first; never cached)
+  01-review   AI-powered code review (token-capped)
+  02-test     Run project test suite
+  03-docs     Documentation checks (diff-aware, advisory)
+  04-lint     Language-aware linting (parallel with docs)
+
+ENVIRONMENT
+  CHECKPOINT_PUSH_TARGET        Remote to forward to (default: origin)
+  CHECKPOINT_REVIEW_TOKENS      Token budget for AI review (default: 8000)
+  CHECKPOINT_AGENT              Agent for review stage (default: claude)
+  CHECKPOINT_OPEN_PR            Open PR after push: 1|0 (default: 1)
+
+USAGE AS GIT REMOTE
+  After 'checkpoint init', push like:
+    git push checkpoint my-feature-branch
+EOF
+}
+
+# ── Init: configure as a git remote ──────────────────────────────────────────
+cmd_init() {
+  local repo_root
+  repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || {
+    echo "checkpoint: not a git repository" >&2; exit 1
+  }
+
+  # Create a bare repo to act as the local remote
+  local gate_dir="${HOME}/.auroraops/gates/$(basename "$repo_root")-$(echo "$repo_root" | md5sum | cut -c1-8).git"
+  mkdir -p "$(dirname "$gate_dir")"
+
+  if [[ ! -d "$gate_dir" ]]; then
+    git init --bare "$gate_dir" >/dev/null 2>&1
+    # Install the post-receive hook that triggers the pipeline
+    cat > "${gate_dir}/hooks/post-receive" <<HOOK
+#!/usr/bin/env bash
+# checkpoint post-receive hook — triggers pipeline on push
+set -euo pipefail
+while read -r old_sha new_sha ref_name; do
+  branch="\${ref_name#refs/heads/}"
+  echo "checkpoint: pipeline starting for \${branch}..."
+  export CHECKPOINT_GATE_DIR="${gate_dir}"
+  export CHECKPOINT_REPO_ROOT="${repo_root}"
+  export CHECKPOINT_BRANCH="\${branch}"
+  export CHECKPOINT_COMMIT_SHA="\${new_sha}"
+  "${SCRIPT_DIR}/checkpoint" _pipeline "\${branch}" "\${new_sha}" "${repo_root}" &
+  echo "checkpoint: pipeline running in background (PID \$!)"
+done
+HOOK
+    chmod +x "${gate_dir}/hooks/post-receive"
+    echo "checkpoint: gate initialized at ${gate_dir}" >&2
+  fi
+
+  # Add as git remote (remove stale one first)
+  git remote remove checkpoint 2>/dev/null || true
+  git remote add checkpoint "$gate_dir"
+  echo "checkpoint: added remote 'checkpoint' pointing to ${gate_dir}" >&2
+  echo "" >&2
+  echo "  Push through the gate with:" >&2
+  echo "    git push checkpoint <branch>" >&2
+  echo "" >&2
+  echo "  Or run interactively:" >&2
+  echo "    checkpoint run" >&2
+}
+
+# ── Run pipeline in a disposable worktree ────────────────────────────────────
+cmd_run() {
+  local branch="${1:-$(git rev-parse --abbrev-ref HEAD)}"
+  local commit_sha
+  commit_sha=$(git rev-parse "origin/${branch}" 2>/dev/null \
+    || git rev-parse "${branch}" 2>/dev/null \
+    || git rev-parse HEAD)
+  local repo_root
+  repo_root=$(git rev-parse --show-toplevel)
+
+  _run_pipeline "$branch" "$commit_sha" "$repo_root"
+}
+
+# ── Internal: pipeline execution ─────────────────────────────────────────────
+_run_pipeline() {
+  local branch="$1"
+  local commit_sha="$2"
+  local repo_root="$3"
+  local short_sha="${commit_sha:0:8}"
+
+  echo "checkpoint: pipeline → ${branch} (${short_sha})" >&2
+  echo "checkpoint: repo     → ${repo_root}" >&2
+  echo "" >&2
+
+  # Create a disposable worktree for the pipeline
+  local wt_path="${CHECKPOINT_WORKTREE_ROOT}/${short_sha}-$$"
+  mkdir -p "$CHECKPOINT_WORKTREE_ROOT"
+  git -C "$repo_root" worktree add --detach "$wt_path" "$commit_sha" 2>/dev/null \
+    || { echo "checkpoint: failed to create pipeline worktree" >&2; return 1; }
+
+  # Export changed files list for diff-aware stages
+  export CHANGED_FILES
+  CHANGED_FILES=$(git -C "$wt_path" diff --name-only HEAD~1 HEAD 2>/dev/null \
+    || git -C "$wt_path" show --name-only --format="" HEAD 2>/dev/null || echo "")
+
+  local pipeline_start
+  pipeline_start=$(date +%s)
+  local overall_result="pass"
+
+  # Helper: run a stage with caching and timing
+  _run_stage() {
+    local stage_name="$1"
+    local stage_script="${SCRIPT_DIR}/stages/${stage_name}.sh"
+    local force="${2:-0}"  # 1 = never cache
+
+    [[ -f "$stage_script" ]] || { echo "checkpoint: stage script missing: $stage_script" >&2; return 1; }
+
+    # Check cache (skip secrets — always runs)
+    if [[ "$force" -eq 0 ]] && cache_hit "$stage_name" "$commit_sha"; then
+      echo "checkpoint [${stage_name}]: CACHED (pass)" >&2
+      emit_event "checkpoint.stage.cache_hit" "{\"stage\":\"${stage_name}\",\"commit\":\"${commit_sha}\"}"
+      return 0
+    fi
+
+    local stage_start
+    stage_start=$(date +%s%3N 2>/dev/null || date +%s)
+    emit_event "checkpoint.stage.start" "{\"stage\":\"${stage_name}\",\"commit\":\"${commit_sha}\"}"
+
+    local stage_exit=0
+    (cd "$wt_path" && CHANGED_FILES="$CHANGED_FILES" bash "$stage_script") || stage_exit=$?
+
+    local stage_end
+    stage_end=$(date +%s%3N 2>/dev/null || date +%s)
+    local duration_ms=$(( stage_end - stage_start ))
+
+    if [[ "$stage_exit" -eq 0 ]]; then
+      [[ "$force" -eq 0 ]] && cache_mark_pass "$stage_name" "$commit_sha"
+      emit_event "checkpoint.stage.end" \
+        "{\"stage\":\"${stage_name}\",\"result\":\"pass\",\"duration_ms\":${duration_ms}}"
+    else
+      emit_event "checkpoint.stage.end" \
+        "{\"stage\":\"${stage_name}\",\"result\":\"fail\",\"duration_ms\":${duration_ms}}"
+      return 1
+    fi
+  }
+
+  # ── Stage 0: Secrets (always runs, never cached) ──
+  if ! _run_stage "00-secrets" 1; then
+    overall_result="fail"
+    echo "" >&2
+    echo "checkpoint: BLOCKED — secrets detected. Remove them and re-push." >&2
+    _cleanup_worktree "$wt_path" "$repo_root"
+    return 1
+  fi
+
+  # ── Stage 1: Review ──
+  if ! _run_stage "01-review"; then
+    overall_result="fail"
+    echo "" >&2
+    echo "checkpoint: BLOCKED — review stage failed. Fix HIGH severity issues." >&2
+    _cleanup_worktree "$wt_path" "$repo_root"
+    return 1
+  fi
+
+  # ── Stage 2: Test ──
+  if ! _run_stage "02-test"; then
+    overall_result="fail"
+    echo "" >&2
+    echo "checkpoint: BLOCKED — tests failed. Fix failing tests and re-push." >&2
+    _cleanup_worktree "$wt_path" "$repo_root"
+    return 1
+  fi
+
+  # ── Stages 3 + 4: Docs and Lint run in PARALLEL ──
+  local docs_exit=0 lint_exit=0
+  echo "" >&2
+  echo "checkpoint: running docs + lint in parallel..." >&2
+
+  _run_stage "03-docs" &
+  local docs_pid=$!
+  _run_stage "04-lint" &
+  local lint_pid=$!
+
+  wait "$docs_pid" || docs_exit=$?
+  wait "$lint_pid" || lint_exit=$?
+
+  if [[ "$lint_exit" -ne 0 ]]; then
+    overall_result="fail"
+    echo "" >&2
+    echo "checkpoint: BLOCKED — lint stage failed." >&2
+    _cleanup_worktree "$wt_path" "$repo_root"
+    return 1
+  fi
+  # docs is advisory — warn but don't block
+
+  # ── All stages passed — push upstream ──
+  echo "" >&2
+  echo "checkpoint: all stages PASSED → pushing to ${CHECKPOINT_PUSH_TARGET}..." >&2
+
+  local push_exit=0
+  git -C "$repo_root" push "${CHECKPOINT_PUSH_TARGET}" "${branch}" 2>&1 || push_exit=$?
+
+  if [[ "$push_exit" -ne 0 ]]; then
+    echo "checkpoint: push to ${CHECKPOINT_PUSH_TARGET} failed" >&2
+    overall_result="fail"
+  else
+    echo "checkpoint: pushed ${branch} to ${CHECKPOINT_PUSH_TARGET}" >&2
+
+    # Open PR if gh is available and CHECKPOINT_OPEN_PR=1
+    if [[ "$CHECKPOINT_OPEN_PR" -eq 1 ]] && command -v gh &>/dev/null; then
+      echo "checkpoint: opening pull request..." >&2
+      gh pr create \
+        --title "$(git -C "$repo_root" log -1 --format='%s' "$branch" 2>/dev/null || echo "$branch")" \
+        --body "Opened automatically by Checkpoint after pipeline passed.
+
+- Secrets scan: PASS
+- AI review: PASS
+- Tests: PASS
+- Lint: PASS
+" \
+        --head "$branch" 2>&1 || echo "checkpoint: PR creation skipped (branch may already have PR)" >&2
+    fi
+  fi
+
+  local pipeline_end
+  pipeline_end=$(date +%s)
+  emit_event "checkpoint.pipeline.end" \
+    "{\"branch\":\"${branch}\",\"commit\":\"${commit_sha}\",\"result\":\"${overall_result}\",\"duration_seconds\":$((pipeline_end - pipeline_start))}"
+
+  _cleanup_worktree "$wt_path" "$repo_root"
+
+  echo "" >&2
+  if [[ "$overall_result" == "pass" ]]; then
+    echo "checkpoint: ✓ pipeline complete — ${branch} is live" >&2
+  else
+    echo "checkpoint: ✗ pipeline failed" >&2
+    return 1
+  fi
+}
+
+_cleanup_worktree() {
+  local wt_path="$1"
+  local repo_root="$2"
+  git -C "$repo_root" worktree remove --force "$wt_path" 2>/dev/null || rm -rf "$wt_path" 2>/dev/null || true
+}
+
+cmd_status() {
+  echo "Recent checkpoint pipeline events:" >&2
+  grep '"type":"checkpoint\.' "${HOME}/.auroraops/events.jsonl" 2>/dev/null | \
+    tail -30 | \
+    python3 -c "
+import sys, json
+for line in sys.stdin:
+    try:
+        d = json.loads(line)
+        t = d.get('type','')
+        p = d.get('payload',{})
+        print(f\"{d.get('ts','')} {t:40} {json.dumps(p)}\")
+    except Exception:
+        pass
+" 2>/dev/null || echo "(no events yet)"
+}
+
+# ── Dispatch ──────────────────────────────────────────────────────────────────
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  init)              cmd_init "$@" ;;
+  run|_pipeline)     _run_pipeline "${1:-$(git rev-parse --abbrev-ref HEAD)}" \
+                       "${2:-$(git rev-parse HEAD)}" \
+                       "${3:-$(git rev-parse --show-toplevel)}" ;;
+  status)            cmd_status ;;
+  cache)
+    case "${1:-}" in
+      clear) cache_clear "${2:-}" ;;
+      *)     echo "checkpoint cache: unknown subcommand" >&2; exit 1 ;;
+    esac ;;
+  help|--help|-h)    usage ;;
+  *)
+    # When invoked with no args or just a branch, run interactively
+    if [[ -z "$cmd" ]]; then
+      cmd_run
+    else
+      echo "checkpoint: unknown command '$cmd'" >&2; usage; exit 1
+    fi
+    ;;
+esac

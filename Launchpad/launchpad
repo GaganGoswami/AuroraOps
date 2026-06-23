@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# launchpad — Main CLI entry point
+# Manages a pool of reusable git worktrees for parallel agent execution.
+#
+# Usage:
+#   launchpad get [--lease] [--holder <label>]   Acquire a worktree
+#   launchpad return <path>                       Release a worktree
+#   launchpad status                              Show pool status
+#   launchpad prune [--yes]                       Prune merged idle slots
+#   launchpad init                                Create example config
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# Source shared libraries
+# shellcheck source=lib/events.sh
+source "${SCRIPT_DIR}/lib/events.sh"
+# shellcheck source=lib/pool.sh
+source "${SCRIPT_DIR}/lib/pool.sh"
+
+usage() {
+  cat >&2 <<'EOF'
+launchpad — pooled git worktree manager for parallel agent execution
+
+COMMANDS
+  get [--lease] [--holder <label>]
+        Acquire a warm worktree from the pool. Prints the path to stdout.
+        --lease       Hold the slot without opening a subshell (for automation).
+        --holder      Label recorded as the lease holder (default: PID).
+
+  return <path>
+        Release a slot back to the pool.
+
+  status
+        Show all pool slots and their states.
+
+  prune [--yes]
+        List (or delete with --yes) idle merged worktrees.
+
+  init
+        Write an example config to ~/.config/launchpad/config.sh
+
+ENVIRONMENT
+  LAUNCHPAD_ROOT         Pool directory (default: ~/.launchpad)
+  LAUNCHPAD_MAX_POOL     Max pool size per repo (default: 8)
+
+HOOKS  (in ~/.config/launchpad/config.sh)
+  LAUNCHPAD_HOOK_POST_CREATE    Runs after a new worktree is created
+  LAUNCHPAD_HOOK_PRE_RESET      Runs before a warm worktree is reset
+EOF
+}
+
+cmd="${1:-help}"
+shift || true
+
+case "$cmd" in
+  get)
+    slot=$(pool_get "$@")
+    # If not --lease, open an interactive subshell in the worktree
+    if [[ "${1:-}" != "--lease" ]]; then
+      echo "🌳 Entered worktree: ${slot}" >&2
+      echo "   Type 'exit' to return it to the pool." >&2
+      start_ts=$(date +%s)
+      (cd "$slot" && exec "${SHELL:-bash}")
+      end_ts=$(date +%s)
+      emit_event "launchpad.worktree.subshell.end" \
+        "{\"worktree_path\":\"${slot}\",\"duration_seconds\":$((end_ts - start_ts))}"
+      pool_return "$slot"
+      echo "🌳 Worktree returned to pool." >&2
+    else
+      echo "$slot"
+    fi
+    ;;
+  return)
+    pool_return "$@"
+    ;;
+  status)
+    pool_list
+    ;;
+  prune)
+    pool_prune "$@"
+    ;;
+  init)
+    cfg="${HOME}/.config/launchpad/config.sh"
+    mkdir -p "$(dirname "$cfg")"
+    if [[ -f "$cfg" ]]; then
+      echo "Config already exists: $cfg" >&2
+    else
+      cat > "$cfg" <<'CONF'
+# Launchpad user config — sourced by the hook runner
+# Set LAUNCHPAD_HOOK_<NAME> to a shell command run in the worktree directory.
+
+# Example: install Node deps after each new worktree is provisioned
+# LAUNCHPAD_HOOK_POST_CREATE="npm install --silent 2>/dev/null || true"
+
+# Example: stop any dev servers before reset
+# LAUNCHPAD_HOOK_PRE_RESET="pkill -f 'node.*dev' 2>/dev/null || true"
+CONF
+      echo "Config written: $cfg" >&2
+    fi
+    ;;
+  help|--help|-h)
+    usage
+    ;;
+  *)
+    echo "launchpad: unknown command '$cmd'" >&2
+    usage
+    exit 1
+    ;;
+esac

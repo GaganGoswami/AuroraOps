@@ -1,0 +1,19 @@
+{
+  "name": "lens-auroraops",
+  "version": "1.0.0",
+  "description": "AuroraOps Lens — browser-native HTML artifact annotation server",
+  "main": "lib/server.js",
+  "bin": {
+    "lens": "./lens"
+  },
+  "scripts": {
+    "start": "node lib/server.js",
+    "test": "node tests/lens.test.js"
+  },
+  "dependencies": {
+    "ws": "^8.16.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# lens — Lens CLI entry point
+# Usage:
+#   lens <file.html>             Open/resume annotation session and print browser URL
+#   lens poll <file.html>        Output pending annotations as agent prompt
+#   lens resolve <file> <annid>  Mark an annotation resolved
+#   lens end <file.html>         End session
+#   lens status                  List active sessions
+#   lens stop                    Stop server
+#   lens --dashboard             Open dashboard in browser
+#   lens start                   Start server daemon (auto-started on other commands)
+#   lens restart                 Restart server
+
+set -euo pipefail
+
+LENS_PORT="${LENS_PORT:-7700}"
+LENS_HOST="${LENS_HOST:-127.0.0.1}"
+BASE_URL="http://${LENS_HOST}:${LENS_PORT}"
+LENS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PID_FILE="${HOME}/.lens-auroraops/server.pid"
+
+_start_server() {
+  mkdir -p "${HOME}/.lens-auroraops"
+  if [[ -f "$PID_FILE" ]]; then
+    existing=$(cat "$PID_FILE" 2>/dev/null || echo "")
+    if [[ -n "$existing" ]] && kill -0 "$existing" 2>/dev/null; then
+      return 0  # already running
+    fi
+  fi
+  LENS_PORT="$LENS_PORT" LENS_HOST="$LENS_HOST" \
+    node "${LENS_DIR}/lib/server.js" &>"${HOME}/.lens-auroraops/server.log" &
+  echo $! > "$PID_FILE"
+  # Give server 1.5s to come up
+  local retries=0
+  while [[ $retries -lt 6 ]]; do
+    if curl -sf "${BASE_URL}/" >/dev/null 2>&1; then return 0; fi
+    sleep 0.25
+    ((retries++))
+  done
+  echo "lens: warning — server did not respond on ${BASE_URL}" >&2
+}
+
+_require_server() {
+  _start_server
+}
+
+_api() {
+  local method="$1"; shift
+  local path="$1"; shift
+  local body="${1:-}"
+  if [[ -n "$body" ]]; then
+    curl -sf -X "$method" "${BASE_URL}${path}" \
+      -H 'Content-Type: application/json' \
+      -d "$body"
+  else
+    curl -sf -X "$method" "${BASE_URL}${path}"
+  fi
+}
+
+CMD="${1:-help}"
+shift || true
+
+case "$CMD" in
+  start)
+    _start_server
+    echo "lens: server at ${BASE_URL}" >&2
+    ;;
+
+  restart)
+    [[ -f "$PID_FILE" ]] && kill "$(cat "$PID_FILE")" 2>/dev/null || true
+    rm -f "$PID_FILE"
+    _start_server
+    echo "lens: restarted at ${BASE_URL}" >&2
+    ;;
+
+  stop)
+    if [[ -f "$PID_FILE" ]]; then
+      kill "$(cat "$PID_FILE")" 2>/dev/null && echo "lens: stopped" || echo "lens: already stopped"
+      rm -f "$PID_FILE"
+    fi
+    ;;
+
+  status)
+    _require_server
+    _api GET "/"
+    ;;
+
+  --dashboard|dashboard)
+    _require_server
+    local dashboard_url="${BASE_URL}/dashboard"
+    echo "lens: dashboard → ${dashboard_url}" >&2
+    open "$dashboard_url" 2>/dev/null || echo "$dashboard_url"
+    ;;
+
+  poll)
+    FILE="${1:?lens poll: <file.html> required}"
+    _require_server
+    ENCODED=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$FILE")
+    BUDGET_HEADER=""
+    [[ -n "${LENS_TOKEN_BUDGET:-}" ]] && BUDGET_HEADER="-H X-Lens-Token-Budget:${LENS_TOKEN_BUDGET}"
+    # shellcheck disable=SC2086
+    curl -sf $BUDGET_HEADER "${BASE_URL}/annotations/${ENCODED}" | \
+      python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('agent_prompt',''))"
+    ;;
+
+  resolve)
+    FILE="${1:?lens resolve: <file.html> required}"
+    ANN_ID="${2:?lens resolve: <annotation_id> required}"
+    SUMMARY="${3:-addressed}"
+    _require_server
+    ENCODED=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$FILE")
+    _api POST "/annotations/${ENCODED}/${ANN_ID}/resolve" \
+      "{\"summary\":\"${SUMMARY}\"}"
+    ;;
+
+  end)
+    FILE="${1:?lens end: <file.html> required}"
+    _require_server
+    ENCODED=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$FILE")
+    _api DELETE "/sessions/${ENCODED}"
+    ;;
+
+  help|--help|-h)
+    cat <<'USAGE'
+lens — AuroraOps visual annotation session manager
+
+Usage:
+  lens <file.html>              Open annotation session; print browser URL
+  lens poll <file.html>         Print pending annotations as agent prompt text
+  lens resolve <f> <id> [msg]  Resolve an annotation by ID
+  lens end <file.html>          End session for file
+  lens status                   List all open sessions (JSON)
+  lens start                    Start server daemon
+  lens restart                  Restart server daemon
+  lens stop                     Stop server daemon
+  lens --dashboard              Open web dashboard in browser
+
+Environment:
+  LENS_PORT          Server port (default: 7700)
+  LENS_HOST          Bind host (default: 127.0.0.1)
+  LENS_TOKEN_BUDGET  Max tokens for annotation prompt (used by poll)
+  LENS_IDLE_TIMEOUT_MS  Auto-shutdown after idle (default: 1800000 / 30min)
+
+Agent integration example (in Orbit loop):
+  # After generating artifact.html:
+  lens artifact.html > /dev/null
+  # Long-poll for feedback and feed to next Orbit iteration:
+  PROMPT=$(lens poll artifact.html)
+  if [[ -n "$PROMPT" ]]; then
+    echo "$PROMPT" >> prompt-next.md
+  fi
+USAGE
+    ;;
+
+  *)
+    # Default: treat CMD as a file path — open a session
+    FILE="$CMD"
+    if [[ ! -f "$FILE" ]]; then
+      echo "lens: file not found: ${FILE}" >&2
+      exit 1
+    fi
+    _require_server
+    ABS_FILE=$(python3 -c "import os,sys; print(os.path.abspath(sys.argv[1]))" "$FILE")
+    ENCODED=$(python3 -c "import urllib.parse,sys; print(urllib.parse.quote(sys.argv[1]))" "$ABS_FILE")
+    # Open/resume session
+    _api POST "/open/${ENCODED}" '{}' >/dev/null
+    VIEWER_URL="${BASE_URL}/view/${ENCODED}"
+    echo "$VIEWER_URL"
+    # Auto-open in browser if interactive terminal
+    if [[ -t 1 ]]; then
+      open "$VIEWER_URL" 2>/dev/null || echo "lens: open ${VIEWER_URL} in your browser" >&2
+    fi
+    ;;
+esac

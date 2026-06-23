@@ -1,0 +1,387 @@
+#!/usr/bin/env bash
+# orbit — Autonomous iterative coding agent loop
+#
+# Usage:
+#   orbit "<objective>" [options]
+#   orbit --resume              Resume last session on current branch
+#
+# Options:
+#   --max-iterations <n>    Stop after n iterations (default: 20)
+#   --token-budget <n>      Stop when cumulative tokens >= n (0 = unlimited)
+#   --agent <name>          Agent CLI to use: claude|copilot|codex|opencode (default: claude)
+#   --worktree <path>       Run inside this worktree (from Launchpad)
+#   --stop-when "<cond>"    Natural-language stop condition evaluated after each iteration
+#   --push                  Push branch after each successful iteration
+#   --current-branch        Use current branch instead of creating orbit/... branch
+#   --model <model>         Model override passed to agent
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=lib/events.sh
+source "${SCRIPT_DIR}/lib/events.sh"
+# shellcheck source=lib/notes.sh
+source "${SCRIPT_DIR}/lib/notes.sh"
+# shellcheck source=lib/tokens.sh
+source "${SCRIPT_DIR}/lib/tokens.sh"
+
+# ── Defaults ──────────────────────────────────────────────────────────────────
+ORBIT_OBJECTIVE=""
+ORBIT_MAX_ITER="${ORBIT_MAX_ITER:-20}"
+ORBIT_TOKEN_BUDGET="${ORBIT_TOKEN_BUDGET:-0}"
+ORBIT_AGENT="${ORBIT_AGENT:-claude}"
+ORBIT_MODEL="${ORBIT_MODEL:-}"
+ORBIT_WORKTREE="${ORBIT_WORKTREE:-}"
+ORBIT_STOP_WHEN="${ORBIT_STOP_WHEN:-}"
+ORBIT_PUSH="${ORBIT_PUSH:-0}"
+ORBIT_CURRENT_BRANCH="${ORBIT_CURRENT_BRANCH:-0}"
+ORBIT_RESUME="${ORBIT_RESUME:-0}"
+ORBIT_MAX_CONSECUTIVE_FAILURES="${ORBIT_MAX_CONSECUTIVE_FAILURES:-3}"
+
+# ── Argument parsing ──────────────────────────────────────────────────────────
+_parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --max-iterations)    ORBIT_MAX_ITER="$2"; shift 2 ;;
+      --token-budget)      ORBIT_TOKEN_BUDGET="$2"; shift 2 ;;
+      --agent)             ORBIT_AGENT="$2"; shift 2 ;;
+      --model)             ORBIT_MODEL="$2"; shift 2 ;;
+      --worktree)          ORBIT_WORKTREE="$2"; shift 2 ;;
+      --stop-when)         ORBIT_STOP_WHEN="$2"; shift 2 ;;
+      --push)              ORBIT_PUSH=1; shift ;;
+      --current-branch)    ORBIT_CURRENT_BRANCH=1; shift ;;
+      --resume)            ORBIT_RESUME=1; shift ;;
+      --help|-h)           _usage; exit 0 ;;
+      -*)
+        echo "orbit: unknown flag '$1'" >&2; _usage; exit 1 ;;
+      *)
+        ORBIT_OBJECTIVE="$1"; shift ;;
+    esac
+  done
+}
+
+_usage() {
+  cat >&2 <<'EOF'
+orbit — autonomous iterative coding agent loop
+
+USAGE
+  orbit "<objective>" [options]
+  orbit --resume
+
+OPTIONS
+  --max-iterations <n>    Max loop iterations (default: 20)
+  --token-budget <n>      Cumulative token ceiling; 0 = unlimited
+  --agent <name>          claude | codex | opencode (default: claude)
+  --model <model>         Model name override
+  --worktree <path>       Run in this Launchpad worktree
+  --stop-when "<cond>"    Stop when agent reports this condition is met
+  --push                  Push branch after each success
+  --current-branch        Use current branch (no orbit/ branch created)
+  --resume                Resume from existing orbit/ branch
+
+ENVIRONMENT
+  ORBIT_AGENT, ORBIT_MODEL, ORBIT_MAX_ITER, ORBIT_TOKEN_BUDGET,
+  ORBIT_MAX_CONSECUTIVE_FAILURES, NOTES_MAX_TOKENS
+EOF
+}
+
+# ── Git helpers ───────────────────────────────────────────────────────────────
+_validate_git_state() {
+  git rev-parse --is-inside-work-tree &>/dev/null || {
+    echo "orbit: not inside a git repository" >&2; exit 1
+  }
+}
+
+_setup_branch() {
+  if [[ "$ORBIT_CURRENT_BRANCH" -eq 1 ]]; then
+    ORBIT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+  elif [[ "$ORBIT_RESUME" -eq 1 ]]; then
+    ORBIT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
+    if [[ "$ORBIT_BRANCH" != orbit/* ]]; then
+      echo "orbit: --resume requires an existing orbit/ branch (current: $ORBIT_BRANCH)" >&2; exit 1
+    fi
+  else
+    local slug
+    slug=$(echo "${ORBIT_OBJECTIVE}" | tr '[:upper:]' '[:lower:]' | \
+           tr -cs '[:alnum:]' '-' | sed 's/--*/-/g; s/-*$//; s/^-*//' | cut -c1-40)
+    ORBIT_BRANCH="orbit/${slug}-$(date +%s | tail -c 5)"
+    git checkout -b "$ORBIT_BRANCH" 2>/dev/null || {
+      # Branch exists — append suffix
+      ORBIT_BRANCH="${ORBIT_BRANCH}-1"
+      git checkout -b "$ORBIT_BRANCH"
+    }
+    echo "orbit: created branch ${ORBIT_BRANCH}" >&2
+  fi
+}
+
+_commit_iteration() {
+  local iteration="$1"
+  local summary="$2"
+  git add -A 2>/dev/null || true
+  if git diff --cached --quiet 2>/dev/null; then
+    return 1  # nothing to commit
+  fi
+  git commit -m "orbit ${iteration}: ${summary}" --no-gpg-sign 2>/dev/null || {
+    echo "orbit: commit failed — uncommitted work preserved for repair" >&2
+    return 2
+  }
+  return 0
+}
+
+# ── Agent invocation ──────────────────────────────────────────────────────────
+_invoke_agent() {
+  local prompt_file="$1"
+  local output_file="$2"
+
+  # Build agent command based on selected agent
+  local agent_cmd model_flag=""
+  agent_cmd="$ORBIT_AGENT"
+  [[ -n "$ORBIT_MODEL" ]] && model_flag="--model $ORBIT_MODEL"
+
+  case "$ORBIT_AGENT" in
+    claude)
+      # shellcheck disable=SC2086
+      claude \
+        --no-interactive \
+        ${model_flag} \
+        --output-format json \
+        -p "$(cat "$prompt_file")" \
+        > "$output_file" 2>&1
+      ;;
+    codex)
+      # shellcheck disable=SC2086
+      codex exec \
+        ${model_flag} \
+        "$(cat "$prompt_file")" \
+        > "$output_file" 2>&1
+      ;;
+    opencode)
+      # shellcheck disable=SC2086
+      opencode run \
+        ${model_flag} \
+        --no-interactive \
+        "$(cat "$prompt_file")" \
+        > "$output_file" 2>&1
+      ;;
+    *)
+      echo "orbit: unknown agent '${ORBIT_AGENT}'" >&2
+      return 1
+      ;;
+  esac
+}
+
+# Build the iteration prompt including notes.md context
+_build_prompt() {
+  local iteration="$1"
+  local prompt_file="$2"
+
+  {
+    echo "You are an autonomous coding agent working on the following objective:"
+    echo ""
+    echo "OBJECTIVE: ${ORBIT_OBJECTIVE}"
+    echo ""
+    echo "ITERATION: ${iteration} / ${ORBIT_MAX_ITER}"
+    echo ""
+
+    if [[ -f "$NOTES_FILE" ]]; then
+      echo "NOTES (your working memory from previous iterations):"
+      echo "---"
+      cat "$NOTES_FILE"
+      echo "---"
+      echo ""
+    fi
+
+    [[ -n "$ORBIT_STOP_WHEN" ]] && \
+      echo "STOP CONDITION: End the loop when this is true: ${ORBIT_STOP_WHEN}"
+
+    cat <<'INSTRUCTIONS'
+
+INSTRUCTIONS:
+1. Make one focused, testable change toward the objective.
+2. Run any relevant tests or validations.
+3. Update notes.md:
+   - Keep "## Active Plan" current with remaining steps.
+   - Append completed work to "## Completed Steps".
+4. End your response with a JSON block on its own line:
+   {"status": "success|failure", "summary": "<one-line summary>", "stop": true|false}
+
+If "stop" is true, the loop will exit cleanly. Use this when the objective is complete
+or the stop condition is met.
+INSTRUCTIONS
+  } > "$prompt_file"
+}
+
+# Parse the final JSON result from agent output
+_parse_result() {
+  local output_file="$1"
+  python3 - "$output_file" <<'PYEOF' 2>/dev/null
+import sys, json, re
+with open(sys.argv[1], 'r', errors='replace') as f:
+    content = f.read()
+# Look for the last JSON block with status field
+for line in reversed(content.splitlines()):
+    line = line.strip()
+    if line.startswith('{') and '"status"' in line:
+        try:
+            d = json.loads(line)
+            print(d.get('status', 'failure'))
+            print(d.get('summary', ''))
+            print(str(d.get('stop', False)).lower())
+            sys.exit(0)
+        except Exception:
+            pass
+# Check for explicit error patterns
+if re.search(r'(low credit|authentication|rate.?limit|permission denied)', content, re.I):
+    print('permanent_error')
+    print('Agent reported permanent error')
+    print('true')
+    sys.exit(0)
+print('failure')
+print('(no structured result found)')
+print('false')
+PYEOF
+}
+
+# ── Main loop ─────────────────────────────────────────────────────────────────
+main() {
+  _parse_args "$@"
+
+  if [[ -z "$ORBIT_OBJECTIVE" && "$ORBIT_RESUME" -eq 0 ]]; then
+    echo "orbit: objective required" >&2; _usage; exit 1
+  fi
+
+  # Change into worktree if specified
+  if [[ -n "$ORBIT_WORKTREE" ]]; then
+    cd "$ORBIT_WORKTREE" || { echo "orbit: cannot enter worktree $ORBIT_WORKTREE" >&2; exit 1; }
+  fi
+
+  _validate_git_state
+  _setup_branch
+
+  # Create run directory for metadata
+  local run_id="${ORBIT_BRANCH//\//-}-$(date +%s)"
+  local run_dir=".orbit/runs/${run_id}"
+  mkdir -p "$run_dir"
+
+  # Initialize notes.md
+  notes_init "$ORBIT_TOKEN_BUDGET"
+
+  # Pre-flight token estimate
+  local estimated_tokens
+  estimated_tokens=$(tokens_preflight_estimate ".")
+  notes_update_budget 0 0
+  python3 -c "
+import re, sys
+with open('notes.md', 'r') as f: c = f.read()
+c = re.sub(r'^- estimated_tokens: .*', '- estimated_tokens: ${estimated_tokens}', c, flags=re.MULTILINE)
+with open('notes.md', 'w') as f: f.write(c)
+" 2>/dev/null || true
+
+  emit_event "orbit.loop.start" \
+    "{\"objective\":\"${ORBIT_OBJECTIVE}\",\"branch\":\"${ORBIT_BRANCH}\",\"token_budget\":${ORBIT_TOKEN_BUDGET},\"estimated_tokens\":${estimated_tokens},\"max_iterations\":${ORBIT_MAX_ITER}}"
+
+  echo "orbit: starting → branch: ${ORBIT_BRANCH}" >&2
+  echo "orbit: token budget: $([ "$ORBIT_TOKEN_BUDGET" -gt 0 ] && echo "$ORBIT_TOKEN_BUDGET" || echo "unlimited") | estimated: ${estimated_tokens}" >&2
+
+  local iteration=0
+  local consecutive_failures=0
+  local stop_reason="max_iterations_reached"
+
+  while [[ "$iteration" -lt "$ORBIT_MAX_ITER" ]]; do
+    ((iteration++))
+    echo "orbit [${iteration}/${ORBIT_MAX_ITER}]: running... (tokens used: $(tokens_format $TOKENS_CUMULATIVE))" >&2
+
+    # Guard context window size before each iteration
+    notes_guard_size
+
+    # Build prompt
+    local prompt_file="${run_dir}/prompt-${iteration}.md"
+    local output_file="${run_dir}/output-${iteration}.txt"
+    _build_prompt "$iteration" "$prompt_file"
+
+    # Invoke agent
+    local agent_exit=0
+    _invoke_agent "$prompt_file" "$output_file" || agent_exit=$?
+
+    # Extract token usage
+    local iter_tokens
+    iter_tokens=$(tokens_extract "$output_file")
+    TOKENS_CUMULATIVE=$(( TOKENS_CUMULATIVE + iter_tokens ))
+    ITERATIONS_COMPLETED=$iteration
+
+    # Update budget in notes.md
+    notes_update_budget "$TOKENS_CUMULATIVE" "$ITERATIONS_COMPLETED"
+
+    emit_event "orbit.iteration.complete" \
+      "{\"iteration\":${iteration},\"tokens_this\":${iter_tokens},\"tokens_cumulative\":${TOKENS_CUMULATIVE},\"exit\":${agent_exit}}"
+
+    # Parse agent result
+    local status summary agent_stop
+    IFS=$'\n' read -r status summary agent_stop < <(_parse_result "$output_file")
+
+    echo "orbit [${iteration}]: ${status} — ${summary}" >&2
+
+    if [[ "$status" == "success" ]]; then
+      consecutive_failures=0
+
+      # Try to commit
+      local commit_exit=0
+      _commit_iteration "$iteration" "$summary" || commit_exit=$?
+
+      if [[ $commit_exit -eq 0 ]]; then
+        [[ "$ORBIT_PUSH" -eq 1 ]] && git push -u origin "$ORBIT_BRANCH" --force-with-lease 2>/dev/null || true
+      elif [[ $commit_exit -eq 2 ]]; then
+        echo "orbit [${iteration}]: commit failed — agent will repair on next iteration" >&2
+      fi
+
+    elif [[ "$status" == "permanent_error" ]]; then
+      echo "orbit: permanent error from agent — aborting" >&2
+      stop_reason="permanent_error"
+      break
+
+    else
+      ((consecutive_failures++))
+      echo "orbit [${iteration}]: rolling back..." >&2
+      git reset --hard HEAD 2>/dev/null || true
+      git clean -fd 2>/dev/null || true
+
+      emit_event "orbit.iteration.failed" \
+        "{\"iteration\":${iteration},\"consecutive_failures\":${consecutive_failures}}"
+
+      if [[ "$consecutive_failures" -ge "$ORBIT_MAX_CONSECUTIVE_FAILURES" ]]; then
+        echo "orbit: ${consecutive_failures} consecutive failures — aborting" >&2
+        stop_reason="consecutive_failures"
+        break
+      fi
+    fi
+
+    # Check stop conditions
+    if [[ "$agent_stop" == "true" ]]; then
+      stop_reason="agent_signaled_complete"
+      break
+    fi
+    if tokens_budget_exceeded "$ORBIT_TOKEN_BUDGET"; then
+      echo "orbit: token budget exhausted (used: ${TOKENS_CUMULATIVE} / budget: ${ORBIT_TOKEN_BUDGET})" >&2
+      stop_reason="token_budget_exhausted"
+      printf "\n## Stop\nReason: token_budget_exhausted. Used: %d / %d\n" "$TOKENS_CUMULATIVE" "$ORBIT_TOKEN_BUDGET" >> "$NOTES_FILE"
+      break
+    fi
+  done
+
+  emit_event "orbit.loop.end" \
+    "{\"stop_reason\":\"${stop_reason}\",\"total_tokens\":${TOKENS_CUMULATIVE},\"total_iterations\":${ITERATIONS_COMPLETED},\"branch\":\"${ORBIT_BRANCH}\"}"
+
+  # Final summary
+  echo "" >&2
+  echo "═══════════════════════════════════════════════════" >&2
+  echo "  orbit complete" >&2
+  echo "  branch:      ${ORBIT_BRANCH}" >&2
+  echo "  iterations:  ${ITERATIONS_COMPLETED}" >&2
+  echo "  tokens used: $(tokens_format $TOKENS_CUMULATIVE)" >&2
+  echo "  stop reason: ${stop_reason}" >&2
+  echo "  review:      git log --oneline ${ORBIT_BRANCH}" >&2
+  echo "  push:        git push origin ${ORBIT_BRANCH}" >&2
+  echo "═══════════════════════════════════════════════════" >&2
+}
+
+main "$@"

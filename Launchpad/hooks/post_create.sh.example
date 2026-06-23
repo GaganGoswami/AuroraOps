@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Example post_create hook — runs in the worktree directory after provisioning
+# Copy to ~/.config/launchpad/hooks/post_create.sh and reference from config:
+#   LAUNCHPAD_HOOK_POST_CREATE="${HOME}/.config/launchpad/hooks/post_create.sh"
+
+echo "launchpad [post_create]: setting up environment in $PWD" >&2
+
+# Example: install npm dependencies if package.json exists
+if [[ -f package.json ]] && command -v npm &>/dev/null; then
+  echo "launchpad [post_create]: running npm install..." >&2
+  npm install --silent 2>/dev/null || true
+fi
+
+# Example: activate Python virtualenv if it exists
+if [[ -f .venv/bin/activate ]]; then
+  echo "launchpad [post_create]: found .venv" >&2
+fi
